@@ -29,6 +29,91 @@
 #include "KokkosKernels_TestStringUtils.hpp"
 #include "KokkosSparse_IOUtils.hpp"
 
+// ----- CHROMA ECL binary (.egr) support -----
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+struct ECLgraph {
+  int nodes;
+  int edges;
+  int* nindex;
+  int* nlist;
+  int* eweight;
+};
+
+inline ECLgraph readECLgraph(const char* const fname) {
+  ECLgraph g;
+  int cnt;
+  FILE* f = fopen(fname, "rb");
+  if (f == NULL) { fprintf(stderr, "ERROR: could not open file %s\n", fname); exit(-1); }
+  cnt = fread(&g.nodes, sizeof(g.nodes), 1, f); if (cnt != 1) exit(-1);
+  cnt = fread(&g.edges, sizeof(g.edges), 1, f); if (cnt != 1) exit(-1);
+  if ((g.nodes < 1) || (g.edges < 0)) exit(-1);
+  g.nindex = (int*)malloc((g.nodes + 1) * sizeof(int));
+  g.nlist  = (int*)malloc(g.edges * sizeof(int));
+  g.eweight = (int*)malloc(g.edges * sizeof(int));
+  cnt = fread(g.nindex, sizeof(int), g.nodes + 1, f); if (cnt != g.nodes + 1) exit(-1);
+  cnt = fread(g.nlist,  sizeof(int), g.edges,     f); if (cnt != g.edges)     exit(-1);
+  cnt = fread(g.eweight, sizeof(int), g.edges, f);
+  if (cnt == 0) { free(g.eweight); g.eweight = NULL; }
+  fclose(f);
+  return g;
+}
+
+inline void freeECLgraph(ECLgraph& g) {
+  if (g.nindex)  free(g.nindex);
+  if (g.nlist)   free(g.nlist);
+  if (g.eweight) free(g.eweight);
+  g.nindex = g.nlist = g.eweight = NULL;
+}
+
+inline bool endsWith(const std::string& s, const std::string& suf) {
+  return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+}
+
+template <typename crsMat_t>
+crsMat_t read_kokkos_egr_matrix(const char* filename) {
+  using graph_t        = typename crsMat_t::StaticCrsGraphType;
+  using row_map_view_t = typename graph_t::row_map_type::non_const_type;
+  using cols_view_t    = typename graph_t::entries_type::non_const_type;
+  using values_view_t  = typename crsMat_t::values_type::non_const_type;
+  using size_type      = typename row_map_view_t::value_type;
+  using lno_t          = typename cols_view_t::value_type;
+  using scalar_t       = typename values_view_t::value_type;
+
+  ECLgraph g = readECLgraph(filename);
+  const lno_t     nr  = static_cast<lno_t>(g.nodes);
+  const size_type nnz = static_cast<size_type>(g.edges);
+
+  row_map_view_t rowmap_view("rowmap_view", nr + 1);
+  cols_view_t    columns_view("colsmap_view", nnz);
+  values_view_t  values_view("values_view",  nnz);
+
+  auto h_rowmap  = Kokkos::create_mirror_view(rowmap_view);
+  auto h_columns = Kokkos::create_mirror_view(columns_view);
+  auto h_values  = Kokkos::create_mirror_view(values_view);
+  for (lno_t i = 0; i <= nr; ++i)        h_rowmap(i)  = static_cast<size_type>(g.nindex[i]);
+  for (size_type i = 0; i < nnz; ++i) {
+    h_columns(i) = static_cast<lno_t>(g.nlist[i]);
+    h_values(i)  = static_cast<scalar_t>(1);
+  }
+  Kokkos::deep_copy(rowmap_view,  h_rowmap);
+  Kokkos::deep_copy(columns_view, h_columns);
+  Kokkos::deep_copy(values_view,  h_values);
+
+  freeECLgraph(g);
+  return crsMat_t("ECLgraph CrsMatrix", nr, nr, nnz, values_view, rowmap_view, columns_view);
+}
+
+template <typename crsMat_t>
+crsMat_t read_any_crsmat(const char* filename) {
+  std::string s(filename);
+  if (endsWith(s, ".egr")) return read_kokkos_egr_matrix<crsMat_t>(filename);
+  return KokkosSparse::Impl::read_kokkos_crst_matrix<crsMat_t>(filename);
+}
+// ----- end CHROMA .egr support -----
+
 void print_options(std::ostream &os, const char *app_name, unsigned int indent = 0) {
   std::string spaces(indent, ' ');
   os << "Usage:" << std::endl
@@ -387,13 +472,13 @@ void run_multi_mem_experiment(Parameters params) {
   // read a and b matrices and store them on slow or fast memory.
   if (params.a_mem_space == 1) {
     fast_crstmat_t a_fast_crsmat;
-    a_fast_crsmat   = KokkosSparse::Impl::read_kokkos_crst_matrix<fast_crstmat_t>(a_mat_file);
+    a_fast_crsmat   = read_any_crsmat<fast_crstmat_t>(a_mat_file);
     a_fast_crsgraph = a_fast_crsmat.graph;
     num_cols        = a_fast_crsmat.numCols();
 
   } else {
     slow_crstmat_t a_slow_crsmat;
-    a_slow_crsmat   = KokkosSparse::Impl::read_kokkos_crst_matrix<slow_crstmat_t>(a_mat_file);
+    a_slow_crsmat   = read_any_crsmat<slow_crstmat_t>(a_mat_file);
     a_slow_crsgraph = a_slow_crsmat.graph;
     num_cols        = a_slow_crsmat.numCols();
   }
